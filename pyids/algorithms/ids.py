@@ -21,7 +21,7 @@ import numpy as np
 
 class IDS:
 
-    def __init__(self, algorithm="SLS"):
+    def __init__(self, n_select = None, algorithm="SLS"):
         self.clf: IDSClassifier = None
         self.cacher = None
         self.ids_ruleset = None
@@ -32,6 +32,7 @@ class IDS:
             RUSM=RandomizedUSMOptimizer
         )
 
+        self.n_select = n_select
         self.algorithm = algorithm
         self.logger = logging.getLogger(IDS.__name__)
 
@@ -54,7 +55,7 @@ class IDS:
             all_rules = IDSRuleSet(ids_rules)
             params.params["all_rules"] = all_rules
         elif self.ids_ruleset and not class_association_rules:
-            print("using provided ids ruleset and not class association rules")
+            #print("using provided ids ruleset and not class association rules")
             params.params["all_rules"] = self.ids_ruleset
 
         params.params["len_all_rules"] = len(params.params["all_rules"])
@@ -68,12 +69,65 @@ class IDS:
             objective_function,
             params,
             random_seed=random_seed,
-            optimizer_args=optimizer_args
+            optimizer_args={**optimizer_args, "n_select": self.n_select}
         )
 
         solution_set = optimizer.optimize()
 
         self.logger.debug("Solution set optimized")
+
+        # Filter rules by n_select using iterative backward elimination:
+        if self.n_select is not None and self.n_select < len(solution_set):
+            self.logger.debug(
+                f"Filtering solution set to {self.n_select} rules using iterative backward elimination"
+            )
+
+            # Start from the full optimized solution and iteratively remove the least-useful rule.
+            # At each step we remove the rule whose removal results in the smallest decrease
+            # (or greatest increase) in the objective value.
+            current_set = set(solution_set)
+
+            # Defensive: if optimizer returns something not set-like.
+            if not isinstance(current_set, set):
+                current_set = set(list(solution_set))
+
+            # Iteratively remove until desired size is reached.
+            while len(current_set) > self.n_select:
+                # Evaluate current objective once per iteration.
+                current_score = objective_function.evaluate(IDSRuleSet(current_set))
+
+                best_rule_to_remove = None
+                best_score_after_removal = None
+                best_delta = None
+
+                # Find rule whose removal yields the best (highest) score after removal.
+                # Equivalently, remove the rule with the smallest marginal contribution.
+                for rule in current_set:
+                    candidate_set = current_set - {rule}
+                    candidate_score = objective_function.evaluate(IDSRuleSet(candidate_set))
+                    delta = current_score - candidate_score
+
+                    if best_score_after_removal is None or candidate_score > best_score_after_removal:
+                        best_rule_to_remove = rule
+                        best_score_after_removal = candidate_score
+                        best_delta = delta
+
+                # If something went wrong, break to avoid infinite loop.
+                if best_rule_to_remove is None:
+                    self.logger.warning(
+                        "Backward elimination could not identify a rule to remove; stopping early."
+                    )
+                    break
+
+                current_set.remove(best_rule_to_remove)
+                self.logger.debug(
+                    f"Backward elimination removed 1 rule (|S|={len(current_set)}), "
+                    f"delta={best_delta}, score_after={best_score_after_removal}"
+                )
+
+            solution_set = IDSRuleSet(current_set)
+            solution_set = solution_set.ruleset
+            self.logger.debug(f"Filtered solution set to {len(solution_set)} rules")
 
         self.clf = IDSClassifier(solution_set)
         self.clf.rules = sorted(self.clf.rules, reverse=True)
